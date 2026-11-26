@@ -107,13 +107,30 @@ Contrato entre la app (Rebuild Strong, `index.html`) y el agente **Vita · Salud
 `POST` del envelope JSON a `https://rebuild-strong-vita.eljugon.workers.dev/`
 (`Content-Type: application/json`). Ese Worker valida `schema: rebuild-strong.btwb-log-batch/v1`
 y reenvía el lote al webhook de Vita. La clave del webhook vive solo en el Worker; el cliente no lleva
-secrets ni `Authorization`. Respuesta no OK → la UI muestra **Error** con el estado HTTP y un recorte
-del cuerpo. Respuesta OK → **Enviado a Vita**. El Worker solo permite CORS desde
-`https://eljugon.github.io`; en `localhost` sin la extensión el navegador bloquea el POST.
+secrets ni `Authorization`. El Worker solo permite CORS desde `https://eljugon.github.io`; en
+`localhost` sin la extensión el navegador bloquea el POST.
+
+Un lote solo queda como **enviado** si el Worker responde HTTP 2xx **y** `{ ok: true, stored: true }`
+(la UI muestra «Guardado en el Worker · batch_id rev N · X logs»). En cualquier otro caso la UI muestra
+**No enviado** con el motivo y el botón **Reintentar**:
+
+- red / CORS → «Sin conexión con el Worker (red o CORS)»;
+- sin respuesta en 25 s → «El Worker no respondió… (sin confirmar)»;
+- HTTP 4xx/5xx → «HTTP 400 · invalid_revision» (campo `error` del Worker);
+- 2xx sin `ok:true, stored:true` → «El Worker no confirmó el guardado».
+
+Antes de enviar, la app comprueba el contrato (`schema`, `batch_id` no vacío, `revision` número finito,
+`logs` array, ≤ 256 KB) y no envía un lote inválido. Si la app se cierra a mitad de un envío, al volver a
+abrirla ese lote aparece como «Envío interrumpido» con **Reintentar** (antes quedaba bloqueado en
+«Logueando…»). **Reenviar** repite la última revisión confirmada; «Editar de nuevo» + aceptar sube la
+revisión; un reintento tras un fallo no salta revisiones. El pie del panel muestra la versión de la app y
+el destino (`Worker`, `extensión (no Worker)` o `portapapeles`). La app no usa service worker y elimina
+cualquiera que quedara registrado.
 
 **Extensión de escritorio** ([`extension/`](../extension/README.md)): si está instalada, llama a
 `RebuildStrong.setVitaTransport` después del transporte por defecto y lo sustituye. El lote va al chat
-de Vita en Grok (JSON compacto, una línea, dentro de un bloque ```json```), sin pasar por el Worker.
+de Vita en Grok (JSON compacto, una línea, dentro de un bloque ```json```), **sin pasar por el Worker**
+(no se guarda en KV). Para volver al Worker en esa pestaña: `RebuildStrong.useWorkerTransport()`.
 
 Si no queda ningún transporte (`setVitaTransport(null)`), la app **copia al portapapeles** un mensaje
 dirigido a Vita (instrucciones + resumen + JSON). Para conectar otro envío:

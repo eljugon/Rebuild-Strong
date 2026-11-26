@@ -502,6 +502,16 @@ function today(){ const d=new Date(); return d.getFullYear()+"-"+String(d.getMon
 
 let drafts={};
 try{ drafts=JSON.parse(localStorage.getItem(LOGS_KEY)||"{}")||{}; }catch(e){ drafts={}; }
+/* Un envío que no terminó (app cerrada / en segundo plano a mitad del POST) dejaba el estado
+   "sending" guardado y la sesión bloqueada para siempre. Al arrancar → error reintentable. */
+(function recoverDrafts(){
+  let ch=false;
+  Object.keys(drafts).forEach(k=>{ const d=drafts[k]; if(!d||typeof d!=="object") return;
+    if(d.st&&d.st.s==="sending"){ d.st={s:"error",msg:"Envío interrumpido: el Worker no llegó a confirmar este lote. Toca «Reintentar»."}; ch=true; }
+    if(d.st&&d.st.s==="sent"&&d.sentRev==null&&typeof d.rev==="number") { d.sentRev=d.rev; ch=true; }
+  });
+  if(ch){ try{ localStorage.setItem(LOGS_KEY,JSON.stringify(drafts)); }catch(e){} }
+})();
 let _dT=0;
 function saveDrafts(now){
   clearTimeout(_dT);
@@ -772,8 +782,11 @@ const VitaBridge={
   send(env){
     try{ const ob=JSON.parse(localStorage.getItem(OUTBOX_KEY)||"[]"); ob.push(env); localStorage.setItem(OUTBOX_KEY,JSON.stringify(ob.slice(-40))); }catch(e){}
     try{ window.dispatchEvent(new CustomEvent("rebuildstrong:vita-batch",{detail:env})); }catch(e){}
-    if(typeof this.transport==="function")
-      return Promise.resolve().then(()=>this.transport(env)).then(r=>({mode:"transport",msg:(r&&r.msg)||`Enviado a Vita · ${env.logs.length} logs`}));
+    if(typeof this.transport==="function"){
+      const t=this.transport, via=t===workerTransport?"worker":"extension";
+      return Promise.resolve().then(()=>t(env)).then(r=>({mode:"transport",via,
+        msg:(r&&r.msg)||(via==="extension"?`Enviado por la extensión (no pasa por el Worker) · ${env.logs.length} logs`:`Enviado a Vita · ${env.logs.length} logs`)}));
+    }
     return copyText(vitaMessage(env)).then(()=>({mode:"clipboard",msg:`Preparado para Vita · ${env.logs.length} logs copiados (pégalos en su chat)`}));
   }
 };
@@ -782,17 +795,55 @@ window.RebuildStrong={vita:VITA,buildEnvelope,vitaMessage,
   outbox(){ try{ return JSON.parse(localStorage.getItem(OUTBOX_KEY)||"[]"); }catch(e){ return []; } },
   resetDraft(w,d){ delete drafts[key(w,d)]; saveDrafts(true); }};
 
-/* iPhone / GitHub Pages: envío directo. La extensión (document_idle) puede sobrescribirlo. */
+/* iPhone / GitHub Pages: envío directo. La extensión (document_idle) puede sobrescribirlo.
+   Solo cuenta como enviado si el Worker responde HTTP 2xx con { ok:true, stored:true }. */
 const VITA_BRIDGE="https://rebuild-strong-vita.eljugon.workers.dev/";
-RebuildStrong.setVitaTransport(async env=>{
-  const r=await fetch(VITA_BRIDGE,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(env)});
+const APP_BUILD="v18 · envío 2026-11-26";
+const VITA_TIMEOUT_MS=25000, VITA_MAX_BYTES=256*1024;
+/* Comprueba el contrato del Worker antes de enviar → error claro en vez de un 400 opaco. */
+function checkEnvelope(env){
+  if(!env||env.schema!==SCHEMA) return "invalid_schema";
+  if(typeof env.batch_id!=="string"||!env.batch_id.trim()) return "invalid_batch_id";
+  if(typeof env.revision!=="number"||!isFinite(env.revision)) return "invalid_revision";
+  if(!Array.isArray(env.logs)) return "invalid_logs";
+  return null;
+}
+async function workerTransport(env,opt){
+  opt=opt||{};
+  const doFetch=opt.fetch||((...a)=>fetch(...a)), url=opt.url||VITA_BRIDGE, timeout=opt.timeout||VITA_TIMEOUT_MS;
+  const bad=checkEnvelope(env);
+  if(bad) throw new Error("Lote inválido ("+bad+"), no se ha enviado");
+  const body=JSON.stringify(env);
+  const bytes=(typeof TextEncoder!=="undefined")?new TextEncoder().encode(body).length:body.length;
+  if(bytes>VITA_MAX_BYTES) throw new Error("Lote demasiado grande ("+Math.round(bytes/1024)+" KB > 256 KB), no se ha enviado");
+  const ac=(typeof AbortController!=="undefined")?new AbortController():null;
+  const timer=ac?setTimeout(()=>ac.abort(),timeout):0;
+  let r;
+  try{
+    r=await doFetch(url,{method:"POST",mode:"cors",cache:"no-store",credentials:"omit",
+      headers:{"Content-Type":"application/json"},body,signal:ac?ac.signal:undefined});
+  }catch(e){
+    if(e&&e.name==="AbortError") throw new Error("El Worker no respondió en "+Math.round(timeout/1000)+" s (sin confirmar)");
+    throw new Error("Sin conexión con el Worker (red o CORS): "+((e&&e.message)||e));
+  }finally{ clearTimeout(timer); }
+  let txt="", js=null;
+  try{ txt=await r.text(); }catch(e){}
+  try{ js=txt?JSON.parse(txt):null; }catch(e){}
   if(!r.ok){
-    let snip="";
-    try{ snip=(await r.text()).replace(/\s+/g," ").trim().slice(0,160); }catch(e){}
-    throw new Error("HTTP "+r.status+(snip?" · "+snip:""));
+    const why=(js&&js.error)||txt.replace(/\s+/g," ").trim().slice(0,160);
+    throw new Error("HTTP "+r.status+(why?" · "+why:""));
   }
-  return {msg:"Enviado a Vita"};
-});
+  if(!js||js.ok!==true||js.stored!==true){
+    const why=js?((js.error)||("ok="+js.ok+", stored="+js.stored)):"respuesta no JSON";
+    throw new Error("El Worker no confirmó el guardado ("+why+")");
+  }
+  const n=(typeof js.logs_count==="number")?js.logs_count:env.logs.length;
+  return {msg:`Guardado en el Worker · ${js.batch_id||env.batch_id} rev ${js.revision!=null?js.revision:env.revision} · ${n} logs`,via:"worker",resp:js};
+}
+RebuildStrong.workerTransport=workerTransport;
+RebuildStrong.checkEnvelope=checkEnvelope;
+RebuildStrong.useWorkerTransport=()=>RebuildStrong.setVitaTransport(workerTransport);
+RebuildStrong.setVitaTransport(workerTransport);
 
 /* ── UI del panel ── */
 const LogUI={
@@ -822,6 +873,7 @@ const LogUI={
       ${st.s==="sent"||st.s==="error"?`<div class="lbtns" style="justify-content:center">
         <button class="lnk" data-a="unlock">Editar de nuevo</button><button class="lnk" data-a="json">${this.showJson?"Ocultar":"Ver"} JSON</button></div>`:""}
       ${this.showJson&&d.payload?`<pre class="pj">${esc(JSON.stringify(d.payload,null,1))}</pre>`:""}
+      <div class="lst" style="opacity:.6;font-size:11px">${esc(APP_BUILD)} · destino: ${VitaBridge.transport===workerTransport?"Worker":typeof VitaBridge.transport==="function"?"extensión (no Worker)":"portapapeles"}${d.st&&d.st.batch?` · ${esc(d.st.batch)} rev ${d.st.rev}`:""}</div>
     </div>`;
     el.innerHTML=h;
   },
@@ -913,15 +965,24 @@ const LogUI={
   accept(resend){
     const d=this.d(), n=this.n, day=this.day, k=key(n,day), act=d.logs.filter(l=>l.on).length;
     if(!act){ toast("No hay logs activos."); return; }
-    d.rev=(d.rev||0)+(resend?0:1);
-    d.st={s:"sending",msg:`Logueando ${act} entrada${act===1?"":"s"}…`}; this.render();
+    if(d.st&&d.st.s==="sending") return; // ya hay un envío en curso (acotado por timeout)
+    // Revisión: reenviar repite la última revisión confirmada; aceptar (o reintentar tras un fallo)
+    // usa la siguiente a la última confirmada, así un reintento no "salta" revisiones.
+    const base=(typeof d.sentRev==="number")?d.sentRev:0;
+    d.rev=resend&&base?base:base+1;
+    d.st={s:"sending",msg:`Enviando ${act} log${act===1?"":"s"} al Worker…`}; this.render();
     // marcar la sesión como hecha en el progreso local existente
     if(!done[k]){ done[k]=1; save(); }
     const mk=document.getElementById("mk"); if(mk){ mk.classList.add("ok"); mk.textContent="✓ Hecha"; }
-    const env=buildEnvelope(n,day); d.payload=env; saveDrafts(true);
-    VitaBridge.send(env).then(r=>{ d.st={s:"sent",msg:r.msg,at:new Date().toISOString(),mode:r.mode}; },
-      err=>{ d.st={s:"error",msg:"Error: "+((err&&err.message)||err)+" · la sesión queda marcada como hecha"}; })
-      .then(()=>{ saveDrafts(true); if(this.n===n&&this.day===day&&this.el()) this.render(); toast(d.st.msg); });
+    const fin=()=>{ saveDrafts(true); if(this.n===n&&this.day===day&&this.el()) this.render(); toast(d.st.msg); };
+    let env;
+    try{ env=buildEnvelope(n,day); d.payload=env; saveDrafts(true); }
+    catch(err){ d.st={s:"error",msg:"Error preparando el lote: "+((err&&err.message)||err)}; return fin(); }
+    Promise.resolve().then(()=>VitaBridge.send(env)).then(r=>{
+        d.sentRev=env.revision;
+        d.st={s:"sent",msg:r.msg,at:new Date().toISOString(),mode:r.mode,via:r.via||null,batch:env.batch_id,rev:env.revision}; },
+      err=>{ d.st={s:"error",msg:"No enviado · "+((err&&err.message)||err),at:new Date().toISOString(),batch:env.batch_id,rev:env.revision}; })
+      .then(fin);
   }
 };
 
@@ -970,12 +1031,13 @@ try{
   document.head.appendChild(l);
 }catch(e){}
 
-/* offline: la app es un único fichero sin recursos externos.
-   Si se sirve desde un dominio, se intenta registrar un service worker; si no, se ignora. */
+/* Sin service worker: sw.js nunca existió (404). Por si algún SW o caché antiguo quedó
+   registrado en este origen, se elimina para que siempre se sirva la versión publicada. */
 try{
-  if("serviceWorker" in navigator && location.protocol.startsWith("http")){
-    navigator.serviceWorker.register("sw.js").catch(()=>{});
+  if("serviceWorker" in navigator && navigator.serviceWorker.getRegistrations){
+    navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{});
   }
+  if(window.caches&&caches.keys) caches.keys().then(ks=>ks.forEach(k=>caches.delete(k))).catch(()=>{});
 }catch(e){}
 try{ if(!app.innerHTML.trim()) render(); }catch(e){
   app.innerHTML="<p style='padding:22px;line-height:1.6'>No se pudo iniciar la app. Recarga la pagina o abrela desde una URL (Netlify Drop).</p>"; }
