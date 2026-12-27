@@ -1,0 +1,10 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const {timeline,stateAt}=require('../js/timer.js');
+const {execFileSync}=require('node:child_process');const path=require('node:path');
+const Y=JSON.parse(execFileSync('python3',['-c','import sys,json;sys.path.insert(0,"gen");from sessions import build_year;print(json.dumps(build_year()))'],{cwd:path.join(__dirname,'..'),maxBuffer:1e8}));
+const dom=Y[3].sessions[6].blocks, dom1=Y[1].sessions[6].blocks,figura4={seq:[['Figura 4',60,1,''],['Paloma',60,1,'']]};
+test('domingo dura 45 minutos',()=>assert.equal(timeline(dom1).at(-1).end,2700));
+test('domingo con test: el temporizador salta la medición',()=>assert.equal(timeline(Y[2].sessions[6].blocks).at(-1).end,1980));
+test('cada lado por separado',()=>assert.deepEqual(timeline(figura4).map(x=>x.side),['izq','dcha','izq','dcha']));
+test('aguanta la pantalla bloqueada',()=>{const t=timeline(dom1);assert.equal(stateAt(t,1000).done,false);const x=stateAt(t,1000);assert.ok(t[x.i].start<=1000&&t[x.i].end>1000);assert.equal(x.left,t[x.i].end-1000);
+  assert.equal(stateAt(t,99999).done,true);assert.equal(stateAt(t,2700).done,true);assert.equal(stateAt(t,0).i,0);});

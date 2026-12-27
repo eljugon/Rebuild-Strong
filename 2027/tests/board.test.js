@@ -1,0 +1,32 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const L=require('../js/loads.js'),B=require('../js/board.js');
+const {INDICATORS,progress,pending,vsPrevious,current,schedule,worstZones}=B;
+const S0=L.emptyState(),mark=(id,v,d='2027-02-01')=>L.addMark(S0,id,v,d);
+const two=(id,a,b)=>L.addMark(L.addMark(S0,id,a,'2027-03-18'),id,b,'2027-06-10');
+const I=id=>INDICATORS.find(i=>i.id===id);
+test('12 titulares',()=>assert.deepEqual(INDICATORS.filter(i=>i.star).map(i=>i.id).sort(),['ANK','BP','BS','DL','GRASA','MAGRA','PESO','PULL','R2K','RHR','VJ','WAIST']));
+test('ids únicos y cada test tiene indicador',()=>{const ids=INDICATORS.map(i=>i.id);assert.equal(new Set(ids).size,ids.length);
+  for(const t of B.T27) for(const f of t.fields){const b=f.replace(/_[ID]$/,'');assert.ok(I(b)||['QUAD'].includes(b),f);}});
+test('bajar también es progresar',()=>assert.equal(progress({start:54,goal:50,dir:'down',id:'RHR'},mark('RHR',52)),0.5));
+test('progreso acotado',()=>{assert.equal(progress(I('BS'),mark('BS',170)),1);assert.equal(progress(I('BS'),mark('BS',130)),0);assert.equal(progress(I('BS'),S0),0);});
+test('objetivo relativo a la primera medición',()=>{const s=two('VJ',50,52.5);assert.equal(current(I('VJ'),s).goal,55);assert.equal(progress(I('VJ'),s),0.5);});
+test('por lados cuenta el peor',()=>{let s=L.addMark(mark('ANK_I',9),'ANK_D',11,'2027-02-01');assert.equal(current(I('ANK'),s).value,9);
+  s=L.addMark(mark('THOM_I',2),'THOM_D',5,'2027-02-01');assert.equal(current(I('THOM'),s).value,5);});
+test('simetría en %',()=>{const s=L.addMark(mark('QUAD_I',45),'QUAD_D',50,'2027-02-01');assert.equal(current(I('QSYM'),s).value,90);});
+test('límite: grasa y cintura',()=>{assert.equal(progress({id:'X',dir:'max',goal:10},mark('X',9.5)),1);assert.equal(progress({id:'X',dir:'max',goal:10},mark('X',10)),0);
+  assert.equal(current(I('WAIST'),mark('WAIST',88)).goal,90);assert.equal(current(I('WAIST'),mark('WAIST',95)).goal,96);});
+test('VO2 estimado sale del remo',()=>assert.equal(current(I('VO2'),mark('R2K',440)).value.toFixed(1),(4100/93).toFixed(1)));
+test('fecha de cada test',()=>{assert.equal(schedule('SN')[0],'2027-01-29');assert.equal(schedule('SN').length,4);assert.equal(schedule('BS')[3],'2027-12-06');});
+test('test no hecho pasa a repesca',()=>{assert.ok(pending(S0,'2027-02-01').some(t=>t.id==='SN'));
+  assert.ok(!pending(L.addMark(S0,'SN',80,'2027-01-29'),'2027-02-01').some(t=>t.id==='SN'));
+  assert.ok(!pending(S0,'2027-01-28').some(t=>t.id==='SN'));assert.deepEqual(pending(S0,'2027-01-15'),[]);});
+test('la repesca no arrastra ciclos viejos',()=>{const p=pending(S0,'2027-04-20');assert.equal(p.filter(t=>t.id==='JK').length,1);assert.ok(!p.some(t=>t.id==='BS'));});
+test('después de acabar no falla',()=>assert.ok(pending(S0,'2028-02-01').length>0));
+test('compara con hace 12 semanas',()=>{assert.equal(vsPrevious('DL',two('DL',180,186)),6);assert.equal(vsPrevious('DL',mark('DL',180)),null);});
+test('las 3 peores zonas',()=>{assert.equal(worstZones(S0),null);
+  let s=S0;for(const [k,v] of Object.entries({ANK_I:6,ANK_D:7,THOM_I:0,THOM_D:0,FOLD:15,ADD:180,THOR_I:30,THOR_D:55,SHO:8}))s=L.addMark(s,k,v,'2027-08-01');
+  assert.deepEqual(worstZones(s).sort(),['hombro','tobillo','toracica']);});
+
+test('la primera semana de un bloque aún enseña lo que faltó del anterior',()=>{assert.ok(pending(S0,'2027-04-13').some(t=>t.id==='MOBD'));assert.ok(!pending(S0,'2027-04-20').some(t=>t.id==='MOBD'));});
+
+test('masa magra: se parte de la primera media mensual',()=>{const s=L.clone27(S0);for(let i=1;i<=9;i++){s.days['2027-01-1'+i]={magra:84};s.days['2027-02-1'+i]={magra:85};}const c=current(I('MAGRA'),s);assert.equal(c.start,84);assert.equal(c.value,85);assert.ok(Math.abs(progress(I('MAGRA'),s)-1/3.5)<1e-9);});

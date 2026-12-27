@@ -88,3 +88,11 @@ http://localhost:8000
 ---
 
 ⚠️ This repo is currently a prototype. The goal is to evolve it into a real produc
+
+## Rebuild Strong 2027
+
+El programa de todo el año vive en [`2027/`](2027/) y se abre en `https://eljugon.github.io/rebuild-strong/2027/`. No comparte datos con el v18.
+
+- Generar la app: `python3 2027/gen/build.py`
+- Pruebas: `python3 -m pytest 2027/tests -q` y `node --test 2027/tests/*.test.*js` (la de la app necesita `jsdom`)
+- Conectar Salud y la copia automática: [`2027/SALUD.md`](2027/SALUD.md)
